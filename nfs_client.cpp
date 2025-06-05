@@ -77,84 +77,94 @@ void sigchld_handler (int sig) {
 }
 
 void child_server(int newsock) {
-    char buffer[1024];
+    char buffer[1024], temp_buf[1024];
     FILE *sock_fp;
     // ανοιγμα του socket file descriptor σαν αρχείο
     if ((sock_fp = fdopen(newsock, "r+")) == NULL)
         perror_exit("fdopen");
 
-    if (fgets(buffer, 1024, sock_fp) == NULL) {
-        fclose(sock_fp);
-        return;
-    }
+    while (1) {
 
-    // αφαιρεση του \n για να μην επηρεαζει το strtok
-    buffer[strcspn(buffer, "\n")] = 0;
-
-    char response[1024];
-    char *cmd = strtok(buffer, " ");
-    char *source = strtok(NULL, " ");
-    char *chunk_str = strtok(NULL, " ");
-    char *data = strtok(NULL, "");
-    if(strcmp(cmd, "LIST") == 0){
-        DIR *dir;
-        struct dirent *entry;
-
-        dir = opendir(source);
-        if(dir == NULL){
-            printf("dir doesnt exist");
-            closedir(dir);
+        if (fgets(buffer, 1024, sock_fp) == NULL) {
+            fclose(sock_fp);
             return;
         }
 
-        while ((entry = readdir(dir)) != NULL) {
-            if (entry->d_type != DT_REG) continue; // ελε΄γχει αν είναι κανονικό αρχείο 
-            fputs(entry->d_name, sock_fp); // στέλνει το ονομα ενός απο τα αρχεία
-            fputs("\n", sock_fp);
+        while (fgets(temp_buf, sizeof(temp_buf), sock_fp) != NULL) {
+            if (strcmp(temp_buf, "END\n") == 0) {
+                break;
+            } else {
+                strcat(buffer, temp_buf);
+            }
         }
-        fputs("\n.\n", sock_fp); // χρησιμοποιείται ώστε ο manager να διαβαζει σωστά αυτό που επιστρέφεται απο τον client
-    } else if (strcmp(cmd, "PULL") == 0){
-        FILE *fp;
-        char line[1024];
-        fp = fopen(source, "r");
-        if (fp == NULL) {
-            perror("fopen");
-            fputs("ERROR: File not found\n", sock_fp);
+
+        char response[1024];
+        char cmd[64], source[256];
+        int chunk_size, offset = 0;
+        char *data = NULL;
+
+        int n = sscanf(buffer, "%s %s %d %n", cmd, source, &chunk_size, &offset);
+        if(n > 2) data = buffer + offset;
+
+        if(strcmp(cmd, "LIST") == 0){
+            DIR *dir;
+            struct dirent *entry;
+
+            dir = opendir(source);
+            if(dir == NULL){
+                printf("dir doesnt exist");
+                closedir(dir);
+                return;
+            }
+
+            while ((entry = readdir(dir)) != NULL) {
+                if (entry->d_type != DT_REG) continue; // ελε΄γχει αν είναι κανονικό αρχείο 
+                fputs(entry->d_name, sock_fp); // στέλνει το ονομα ενός απο τα αρχεία
+                fputs("\n", sock_fp);
+            }
+            fputs("\n.\n", sock_fp); // χρησιμοποιείται ώστε ο manager να διαβαζει σωστά αυτό που επιστρέφεται απο τον client
+        } else if (strcmp(cmd, "PULL") == 0){
+            FILE *fp;
+            char line[1024];
+            fp = fopen(source, "r");
+            if (fp == NULL) {
+                perror("fopen");
+                fputs("ERROR: File not found\n", sock_fp);
+                fputs(".\n", sock_fp);
+                fflush(sock_fp);
+                return;
+            }
+
+            while (fgets(line, sizeof(line), fp)) {
+                fputs(line, sock_fp);  // επιστρέφει καθε γραμμή του αρχείου
+            }
+
             fputs("\n.\n", sock_fp);
-            fflush(sock_fp);
-            return;
+            fclose(fp);
+        } else if(strcmp(cmd, "PUSH") == 0){
+            printf("%s\n", data);
+            fflush(stdout);
+            FILE *fp;
+            if(chunk_size == -1){ // αν ειναι -1 ανοιγει αρχείο για γραψιμο απο την αρχή
+                fp = fopen(source, "w");
+            } else if(chunk_size == 0) return; 
+            else // αλλιώς ανοιγει για προσθ΄ήκη
+                fp = fopen(source, "a");
+
+            if (fp == NULL) {
+                perror("Error opening file");
+                return;
+            }
+
+            size_t written;
+            if ((written = fwrite(data, sizeof(char), chunk_size, fp)) < chunk_size) {
+                fprintf(stderr, "Did not write all bytes");
+            }
+
+            fclose(fp);
         }
-
-        while (fgets(line, sizeof(line), fp)) {
-            fputs(line, sock_fp);  // επιστρέφει καθε γραμμή του αρχείου
-        }
-
-        fputs("\n.\n", sock_fp);
-        fclose(fp);
-    } else if(strcmp(cmd, "PUSH") == 0){
-        size_t chunk_size = (size_t)atoi(chunk_str);
-        FILE *fp;
-        if(chunk_size == -1){ // αν ειναι -1 ανοιγει αρχείο για γραψιμο απο την αρχή
-            fp = fopen(source, "w");
-        } else if(chunk_size == 0) return; 
-        else // αλλιώς ανοιγει για προσθ΄ήκη
-            fp = fopen(source, "a");
-
-        if (fp == NULL) {
-            perror("Error opening file");
-            return;
-        }
-
-        size_t written;
-        if ((written = fwrite(data, sizeof(char), chunk_size, fp)) < chunk_size) {
-            fprintf(stderr, "Did not write all bytes");
-        }
-
-        fclose(fp);
-        fputs("\n.\n", sock_fp);
+        fflush(sock_fp);
     }
-    fflush(sock_fp);
-
     fclose(sock_fp);
     close(newsock);
 }
