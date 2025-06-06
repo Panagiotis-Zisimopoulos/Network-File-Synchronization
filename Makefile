@@ -8,7 +8,7 @@ nfs_client: nfs_client.cpp
 	g++ -o $@ $^
 
 nfs_manager: nfs_manager.cpp
-	g++ -o $@ $^
+	g++ -o $@ $^ -pthread
 
 clean:
 	rm -f $(TARGETS)

@@ -14,11 +14,14 @@
 #include <string>
 #include <ctime>
 #include <iostream>
+#include <fcntl.h>
+#include <errno.h>
 
 void sigchld_handler (int sig); 
 // διαχειρίζεται τις εντολες που στελνονται απο manager
 void child_server(int newsock);
 void perror_exit(std::string message);
+int read_line(int fd, char *buf, size_t maxlen);
 
 int main(int argc, char *argv[]) {
     char *manager_log = NULL;
@@ -76,24 +79,38 @@ void sigchld_handler (int sig) {
     while (waitpid(-1, NULL, WNOHANG) > 0);
 }
 
+int read_line(int fd, char *buf, size_t buf_size) {
+    int bytes, len = 0;
+    char c;
+    while (len < buf_size - 1) {
+        bytes = read(fd, &c, 1);
+        if(bytes == 0) break;
+        else if (bytes == 1) {
+            buf[len++] = c;
+            if (c == '\n') break;
+        } else {
+            if (errno == EINTR) continue; // για signal interupt
+            return -1;
+        }
+    }
+    buf[len] = '\0';
+    return len;
+}
+
 void child_server(int newsock) {
-    char buffer[1024], temp_buf[1024];
-    FILE *sock_fp;
-    // ανοιγμα του socket file descriptor σαν αρχείο
-    if ((sock_fp = fdopen(newsock, "r+")) == NULL)
-        perror_exit("fdopen");
+    char buffer[2048], temp_buf[2048];
 
     while (1) {
-
-        if (fgets(buffer, 1024, sock_fp) == NULL) {
-            fclose(sock_fp);
+        if (read_line(newsock, buffer, sizeof(buffer)) <= 0) {
+            close(newsock);
             return;
         }
 
-        while (fgets(temp_buf, sizeof(temp_buf), sock_fp) != NULL) {
+        while (read_line(newsock, temp_buf, sizeof(temp_buf)) > 0) {
             if (strcmp(temp_buf, "END\n") == 0) {
                 break;
             } else {
+
                 strcat(buffer, temp_buf);
             }
         }
@@ -104,68 +121,76 @@ void child_server(int newsock) {
         char *data = NULL;
 
         int n = sscanf(buffer, "%s %s %d %n", cmd, source, &chunk_size, &offset);
-        if(n > 2) data = buffer + offset;
+        if (n > 2) data = buffer + offset;
 
-        if(strcmp(cmd, "LIST") == 0){
-            DIR *dir;
+        printf("SOURCE: %s\n", source);
+        fflush(stdout);
+
+        if (strcmp(cmd, "LIST") == 0) {
+            DIR *dir = opendir(source);
+            if (dir == NULL) {
+                write(STDERR_FILENO, "dir doesn't exist\n", 18);
+                return;
+            }
+
             struct dirent *entry;
-
-            dir = opendir(source);
-            if(dir == NULL){
-                printf("dir doesnt exist");
-                closedir(dir);
-                return;
-            }
-
             while ((entry = readdir(dir)) != NULL) {
-                if (entry->d_type != DT_REG) continue; // ελε΄γχει αν είναι κανονικό αρχείο 
-                fputs(entry->d_name, sock_fp); // στέλνει το ονομα ενός απο τα αρχεία
-                fputs("\n", sock_fp);
+                if (entry->d_type != DT_REG) continue;
+                write(newsock, entry->d_name, strlen(entry->d_name));
+                write(newsock, "\n", 1);
             }
-            fputs("\n.\n", sock_fp); // χρησιμοποιείται ώστε ο manager να διαβαζει σωστά αυτό που επιστρέφεται απο τον client
-        } else if (strcmp(cmd, "PULL") == 0){
-            FILE *fp;
-            char line[1024];
-            fp = fopen(source, "r");
-            if (fp == NULL) {
-                perror("fopen");
-                fputs("ERROR: File not found\n", sock_fp);
-                fputs(".\n", sock_fp);
-                fflush(sock_fp);
+            write(newsock, ".\n", 2);
+            closedir(dir);
+        } 
+        
+        else if (strcmp(cmd, "PULL") == 0) {
+            int file = open(source, O_RDONLY);
+            if (file < 0) {
+                write(newsock, "File not found\n", 15);
+                write(newsock, ".\n", 2);
                 return;
             }
 
-            while (fgets(line, sizeof(line), fp)) {
-                fputs(line, sock_fp);  // επιστρέφει καθε γραμμή του αρχείου
+            char buffer[1024];
+            ssize_t bytes, total = 0;
+            while ((bytes = read(file, buffer, sizeof(buffer))) > 0) {
+                total += bytes;
+            }
+            lseek(file, 0, SEEK_SET); //παει στην αρχη του αρχείου
+
+            char header[64];
+            int header_len = snprintf(header, sizeof(header), "%zd ", total);
+            write(newsock, header, header_len);
+
+            while ((bytes = read(file, buffer, sizeof(buffer))) > 0) {
+                write(newsock, buffer, bytes);
             }
 
-            fputs("\n.\n", sock_fp);
-            fclose(fp);
-        } else if(strcmp(cmd, "PUSH") == 0){
-            printf("%s\n", data);
-            fflush(stdout);
-            FILE *fp;
-            if(chunk_size == -1){ // αν ειναι -1 ανοιγει αρχείο για γραψιμο απο την αρχή
-                fp = fopen(source, "w");
-            } else if(chunk_size == 0) return; 
-            else // αλλιώς ανοιγει για προσθ΄ήκη
-                fp = fopen(source, "a");
+            close(file);
+        } 
+        
+        else if (strcmp(cmd, "PUSH") == 0) {
+            int file;
 
-            if (fp == NULL) {
-                perror("Error opening file");
+            if (chunk_size == -1) {// αν ειναι -1 ανοιγει αρχείο για γραψιμο απο την αρχή (χρηση για να καθαρίζει το αρχείο πριν από συγχρονισμο)
+                file = open(source, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (file >= 0) close(file);
+                continue;
+            } else if (chunk_size == 0) return; 
+            else file = open(source, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+            if (file < 0) {
+                write(STDERR_FILENO, "Error opening file\n", 20);
                 return;
             }
 
-            size_t written;
-            if ((written = fwrite(data, sizeof(char), chunk_size, fp)) < chunk_size) {
-                fprintf(stderr, "Did not write all bytes");
+            ssize_t written_b = write(file, data, chunk_size);
+            if (written_b < chunk_size && chunk_size != -1) {
+                write(STDERR_FILENO, "Did not write all bytes\n", 25);
             }
-
-            fclose(fp);
+            close(file);
         }
-        fflush(sock_fp);
     }
-    fclose(sock_fp);
     close(newsock);
 }
 
