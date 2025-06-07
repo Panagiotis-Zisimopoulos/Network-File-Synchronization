@@ -16,22 +16,32 @@
 #include <sstream>
 #include <queue>
 #include <pthread.h>
+#include <list>
 
 pthread_mutex_t mutex;
 pthread_cond_t not_full;
 pthread_cond_t not_empty;
+pthread_cond_t dirpairs_not_empty;
 
 struct DirPair{
     std::string file, source, s_host, target, t_host;
     int s_port, t_port;
 };
 
+struct DirPairInfo{
+    std::string file, source, s_host, target, t_host;
+    int s_port, t_port, in_queue;
+};
+
 // Ουρά για τα ζεύγη
 std::queue<DirPair> DirPairQueue;
 // ολα τα ζευγαρια πριν μπουν στην ουρά των workers DirPairQueue
 std::queue<DirPair> DirPairs;
+// Λιστα με τα δεδομένα των ζεύγων
+std::list<DirPairInfo> DirPairList;
 bool done = false;
 int bufferSize;
+int shutdown_flag = 0;
 
 void perror_exit(std::string message);
 
@@ -40,6 +50,7 @@ int create_socket(const std::string hostname, int port);
 void read_config_file(char *config);
 void *worker(void *ptr);
 void* producer(void* arg);
+void *console_command_receiver(void *port);
 void list_and_push_files(std::string source, std::string s_host, int s_port,std::string target, std::string t_host, int t_port);
 
 int main(int argc, char *argv[]) {
@@ -62,17 +73,19 @@ int main(int argc, char *argv[]) {
     pthread_mutex_init(&mutex, NULL);
     pthread_cond_init(&not_empty, NULL);
     pthread_cond_init(&not_full, NULL);
+    pthread_cond_init(&dirpairs_not_empty, NULL);
 
-    pthread_t produc;
-    pthread_t consumers[bufferSize];
+    pthread_t produc, consumers[bufferSize], socket_thread;
 
     pthread_create(&produc, NULL, producer, (void*)config_file);
     for (int i = 0; i < bufferSize; ++i)
         pthread_create(&consumers[i], NULL, worker, NULL);
+    pthread_create(&socket_thread, NULL, console_command_receiver, &port_number);
 
     pthread_join(produc, NULL);
     for (int i = 0; i < bufferSize; ++i)
         pthread_join(consumers[i], NULL);
+    pthread_join(socket_thread, NULL);
 
     pthread_mutex_destroy(&mutex);
     pthread_cond_destroy(&not_empty);
@@ -170,7 +183,22 @@ void list_and_push_files(std::string source, std::string s_host, int s_port,std:
             dp.t_host = t_host;
             dp.t_port = t_port;
 
-            DirPairs.push(dp);
+            bool found = false;
+            for (auto& dpList : DirPairList) {
+                if (dp.file == dpList.file && dp.source == dpList.source && dp.s_host == dpList.s_host && dp.target == dpList.target && dp.t_host == dpList.t_host && dp.s_port == dpList.s_port && dp.t_port == dpList.t_port) {
+                    found = true;
+                    if (dpList.in_queue == 0) {
+                        DirPairs.push(dp);
+                        dpList.in_queue = 1;
+                    }
+                    break;
+                }
+            }
+            if (!found) {
+                DirPairInfo newDp {dp.file, dp.source, dp.s_host, dp.target, dp.t_host, dp.s_port, dp.t_port, 1};
+                DirPairList.push_back(newDp);
+                DirPairs.push(dp);
+            }
         }
     }
     fclose(sock_fp);
@@ -269,12 +297,22 @@ void* producer(void* arg) {
     read_config_file(config_file);
 
     pthread_mutex_lock(&mutex);
-    while(!DirPairs.empty()) {
+    while (!shutdown_flag) {
+        while (DirPairs.empty() && !shutdown_flag)
+            pthread_cond_wait(&dirpairs_not_empty, &mutex); // περιμενει να μπει νέο job στο γενικό queue για να συνεχισει
+        if (shutdown_flag) break;
         while (DirPairQueue.size() >= bufferSize)
             pthread_cond_wait(&not_full, &mutex);
         
         DirPair dp = DirPairs.front();
         DirPairs.pop();
+
+        for (auto& dpList : DirPairList) {
+            if(dp.file == dpList.file && dp.source == dpList.source && dp.s_host == dpList.s_host && dp.target == dpList.target && dp.t_host == dpList.t_host && dp.s_port == dpList.s_port && dp.t_port == dpList.t_port){
+                dpList.in_queue = 0;
+                break;
+            }
+        }
 
         DirPairQueue.push(dp);
         pthread_cond_signal(&not_empty);
@@ -284,4 +322,82 @@ void* producer(void* arg) {
     pthread_mutex_unlock(&mutex);
 
     pthread_exit(NULL);
+}
+
+void *console_command_receiver(void *port){
+     int port_number = *(int *)port;
+     int sock, newsock;
+    struct sockaddr_in server, client;
+    socklen_t clientlen;
+    struct sockaddr *serverptr=(struct sockaddr *)&server;
+    struct sockaddr *clientptr=(struct sockaddr *)&client;
+    struct hostent *rem;
+
+    if ((sock = socket(AF_INET, SOCK_STREAM, 0)) < 0)
+        perror_exit("socket");
+
+    server.sin_family = AF_INET;
+    server.sin_addr.s_addr = htonl(INADDR_ANY);
+    server.sin_port = htons(port_number);
+
+    if (bind(sock, serverptr, sizeof(server)) < 0)
+        perror_exit("bind");
+
+    if (listen(sock, 1) < 0) perror_exit("listen");
+        printf("Listening for console on port %d\n", port_number);
+
+
+    while (1) {
+
+        if (shutdown_flag) {
+            break;
+        }
+        if ((newsock = accept(sock, clientptr, &clientlen)) < 0)
+            perror_exit("accept");
+
+        printf("Console connected\n");
+
+        char buffer[512];
+        ssize_t n;
+        while ((n = read(newsock, buffer, sizeof(buffer)-1)) > 0) {
+            buffer[n] = '\0';
+
+            buffer[strcspn(buffer, "\r\n")] = '\0';
+            printf("Received from console: %s\n", buffer);
+
+            char cmd[100];
+            int offset = 0;
+            sscanf(buffer, "%s %n", cmd, &offset);
+            std::string data(buffer + offset);
+
+            if(strcmp(cmd, "add") == 0){
+                for (char& c : data) {
+                    if (c == '@' || c == ':' || c == '-' || c == '>') 
+                        c = ' ';
+                }
+    
+                std::istringstream iss(data);
+                std::string source, s_host, s_port, target, t_host, t_port;
+    
+                iss >> source >> s_host >> s_port >> target >> t_host >> t_port;
+
+                list_and_push_files(source,s_host, std::stoi(s_port), target, t_host, std::stoi(t_port));
+                pthread_cond_broadcast(&dirpairs_not_empty);
+
+            } else if(strcmp(cmd, "shutdown") == 0){
+                shutdown_flag = 1;
+                pthread_cond_broadcast(&dirpairs_not_empty);
+                pthread_cond_broadcast(&not_full);
+                pthread_cond_broadcast(&not_empty);
+                break;
+            }
+            
+        }
+
+        close(newsock);
+    }
+
+    close(sock);
+    pthread_exit(NULL);
+    return NULL;
 }
