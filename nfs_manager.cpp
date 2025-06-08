@@ -39,6 +39,10 @@ std::queue<DirPair> DirPairQueue;
 std::queue<DirPair> DirPairs;
 // Λιστα με τα δεδομένα των ζεύγων
 std::list<DirPairInfo> DirPairList;
+// global για να χρησιμοποιω για write
+int newsock = -1;
+
+char *manager_log;
 bool done = false;
 int bufferSize;
 int shutdown_flag = 0;
@@ -54,7 +58,7 @@ void *console_command_receiver(void *port);
 void list_and_push_files(std::string source, std::string s_host, int s_port,std::string target, std::string t_host, int t_port);
 
 int main(int argc, char *argv[]) {
-    char *manager_log = NULL;
+    manager_log = NULL;
     char *config_file = NULL;
     int worker_limit = 5, port_number;
     
@@ -70,16 +74,19 @@ int main(int argc, char *argv[]) {
             }
         }
     }
+
     pthread_mutex_init(&mutex, NULL);
-    pthread_cond_init(&not_empty, NULL);
+    pthread_cond_init(&not_empty, NULL); 
     pthread_cond_init(&not_full, NULL);
-    pthread_cond_init(&dirpairs_not_empty, NULL);
+    pthread_cond_init(&dirpairs_not_empty, NULL); // condition var για να ειδοποιήσει τον Producer οτι υπαρχουν νέα jobs στο DirPairs queue
 
     pthread_t produc, consumers[bufferSize], socket_thread;
 
+    // Δημιουργια thread pool
     pthread_create(&produc, NULL, producer, (void*)config_file);
     for (int i = 0; i < bufferSize; ++i)
         pthread_create(&consumers[i], NULL, worker, NULL);
+    // thread για την επικοινωνία με console
     pthread_create(&socket_thread, NULL, console_command_receiver, &port_number);
 
     pthread_join(produc, NULL);
@@ -111,7 +118,8 @@ void read_config_file(char *config){
         if (strlen(dir_pair) > 0 && dir_pair[strlen(dir_pair) - 1] == '\n') 
             dir_pair[strlen(dir_pair) - 1] = '\0'; 
 
-        for (char& c : dir_pair) {
+        // χωριζω το ζευγος στους ενδιαμεσους του χαρακτήρες
+        for (char& c : dir_pair) { 
             if (c == '@' || c == ':') 
                 c = ' ';
         }
@@ -163,9 +171,16 @@ void list_and_push_files(std::string source, std::string s_host, int s_port,std:
     if ((sock_fp = fdopen(sock, "r+")) == NULL)
         perror_exit("fdopen");
 
+    // χρηση END για να δηλωνω το τελος της εντολής (πιο χρησιμο στο PUSH)
     fprintf(sock_fp, "%s", buf);
     fprintf(sock_fp, "END\n");
     fflush(sock_fp);
+
+    FILE *file = fopen(manager_log, "a");
+    if(file == NULL){
+        perror("opening file");
+        exit(1);
+    }
 
     DirPair dp;
     while (fgets(buffer, sizeof(buffer), sock_fp)) {
@@ -174,7 +189,6 @@ void list_and_push_files(std::string source, std::string s_host, int s_port,std:
             break;
         } else {
             buffer[strcspn(buffer, "\n")] = '\0';
-            printf("READ: %s\n", buffer);
             dp.file = buffer;
             dp.source = source;
             dp.s_host = s_host;
@@ -183,14 +197,15 @@ void list_and_push_files(std::string source, std::string s_host, int s_port,std:
             dp.t_host = t_host;
             dp.t_port = t_port;
 
-            bool found = false;
+            // Ελεγχος αν βρισκεται στην ουρα γαι την προσθηκη του
+            bool found = false, inqueue = false;
             for (auto& dpList : DirPairList) {
                 if (dp.file == dpList.file && dp.source == dpList.source && dp.s_host == dpList.s_host && dp.target == dpList.target && dp.t_host == dpList.t_host && dp.s_port == dpList.s_port && dp.t_port == dpList.t_port) {
                     found = true;
                     if (dpList.in_queue == 0) {
                         DirPairs.push(dp);
                         dpList.in_queue = 1;
-                    }
+                    } else inqueue = true;
                     break;
                 }
             }
@@ -199,12 +214,33 @@ void list_and_push_files(std::string source, std::string s_host, int s_port,std:
                 DirPairList.push_back(newDp);
                 DirPairs.push(dp);
             }
+
+            time_t cmd_time;
+            time(&cmd_time);
+            char formatted[1024];
+            std::tm* timeinfo = std::localtime(&cmd_time);
+            std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+            char log[2048] = "";
+            if (newsock != -1) {
+                if(inqueue){    
+                    snprintf(log, sizeof(log), "%s Already in queue: %s/%s@%s:%d\n", formatted, dp.source.c_str(), dp.file.c_str(), dp.s_host.c_str(), dp.s_port);
+                    write(newsock, log, strlen(log));
+                } else {
+                    snprintf(log, sizeof(log), "%s Added file: %s/%s@%s:%d -> %s/%s@%s:%d\n", formatted, dp.source.c_str(), dp.file.c_str(), dp.s_host.c_str(), dp.s_port, dp.target.c_str(), dp.file.c_str(), dp.t_host.c_str(), dp.t_port);
+                    write(newsock, log, strlen(log));
+                    printf("%s", log);
+    
+                }
+                fprintf(file, "%s", log);
+                fflush(file);
+            }
         }
     }
+    fclose(file);
     fclose(sock_fp);
 }
 
-void *worker(void *ptr){
+void *worker(void *ptr){ // Ο consumer function του thread pool 
     DirPair dp;
     while(1){
         pthread_mutex_lock(&mutex);
@@ -217,11 +253,22 @@ void *worker(void *ptr){
             break;
         }
 
-        dp = DirPairQueue.front(); // κανει pop απο την ουρα για να ακολουθησει η διαδικασια του PULL / PUSH
-        DirPairQueue.pop();
+        dp = DirPairQueue.front(); 
+        DirPairQueue.pop(); // κανει pop απο την ουρα για να ακολουθησει η διαδικασια του PULL / PUSH
+
+        bool inqueue = false;
+        for (auto& dpList : DirPairList) {
+            if (dp.file == dpList.file && dp.source == dpList.source && dp.s_host == dpList.s_host && dp.target == dpList.target && dp.t_host == dpList.t_host && dp.s_port == dpList.s_port && dp.t_port == dpList.t_port && dpList.in_queue == 1) {
+                inqueue = true;
+                dpList.in_queue = 0;
+                break;
+            }
+        }
 
         pthread_cond_signal(&not_full);
         pthread_mutex_unlock(&mutex);
+
+        if(!inqueue) continue;
 
         int sock, i;
         char buf[1024];
@@ -230,8 +277,6 @@ void *worker(void *ptr){
         
         // για συνδεση με source (για PULL)
         sock = create_socket(dp.s_host, dp.s_port);
-
-        printf("Connecting - port: %d\n", dp.s_port);
 
         std::string filepath = dp.source + "/" + dp.file;
         std::string pull = "PULL " + filepath + "\nEND\n";
@@ -259,34 +304,86 @@ void *worker(void *ptr){
         char temp[1024];
         int temp_len = 0;
         int bytes_read = 0;
+        char error_buf[1024] = "", error_buf_push[1024] = "";
+        int error_count_pull = 0, error_count_push, total_bytes_pull = 0, total_bytes_push = 0;
+        char result[64] = "SUCCESS";
+        char details[1024] = "";
+
+        FILE *file = fopen(manager_log, "a");
+        if(file == NULL){
+            perror("opening file");
+            exit(1);
+        }
 
         while (bytes_read < data_size_int) {
             int n = read(sock, &ch, 1);
             if (n <= 0) {
-                perror("read");
+                printf("Error: %s\n", strerror(errno));
+                snprintf(error_buf, sizeof(error_buf), "%s", strerror(errno));
+                error_count_pull++;
                 break;
             }
+            total_bytes_pull += n;
 
             temp[temp_len++] = ch;
             bytes_read++;
-
+            // αν φτασει το όριο του chunk το στελνω με push
             if (temp_len == 1024) {
                 snprintf(push_msg, sizeof(push_msg), "PUSH %s %d ", filepath.c_str(), temp_len);
-                write(push_sock, push_msg, strlen(push_msg));
-                write(push_sock, temp, temp_len);
-                write(push_sock, "\nEND\n", 5);
+                int n = write(push_sock, push_msg, strlen(push_msg));
+                if (n == -1 || write(push_sock, temp, temp_len) == -1 || write(push_sock, "\nEND\n", 5) == -1) {
+                    total_bytes_push = total_bytes_push + n + temp_len;
+                    printf("Error: %s\n", strerror(errno));
+                    snprintf(error_buf_push, sizeof(error_buf_push), "%s", strerror(errno));
+                    error_count_push++;
+                }
                 temp_len = 0;
             }
         }
-
+        // αν έχει μείνει chunk γινεται push
         if (temp_len > 0) {
             snprintf(push_msg, sizeof(push_msg), "PUSH %s %d ", filepath.c_str(), temp_len);
-            write(push_sock, push_msg, strlen(push_msg));
-            write(push_sock, temp, temp_len);
-            write(push_sock, "\nEND\n", 5);
+            int n = write(push_sock, push_msg, strlen(push_msg));
+            if (n == -1 || write(push_sock, temp, temp_len) == -1 || write(push_sock, "\nEND\n", 5) == -1) {
+                total_bytes_push = total_bytes_push + n + temp_len;
+                printf("Error: %s\n", strerror(errno));
+                snprintf(error_buf_push, sizeof(error_buf_push), "%s", strerror(errno));
+                error_count_push++;
+            }
         }
         close(sock);
         close(push_sock);
+
+        snprintf(details, sizeof(details), "%d bytes pulled", total_bytes_pull);
+        if(error_count_pull > 0) {
+            snprintf(result, sizeof(result), "ERROR");
+            snprintf(details, sizeof(details), "%s", error_buf);
+        }
+        time_t cmd_time;
+        time(&cmd_time);
+        char formatted[1024];
+        std::tm* timeinfo = std::localtime(&cmd_time);
+        std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+        char log[4096] = "";
+        snprintf(log, sizeof(log), "%s [%s/%s@%s:%d] [%s/%s@%s:%d] [%lu] [%s] [%s]\n", formatted, dp.source.c_str(), dp.file.c_str(),dp.s_host.c_str(), dp.s_port, dp.target.c_str(), dp.file.c_str(), dp.t_host.c_str(), dp.t_port, (unsigned long)pthread_self(), result, details);
+        fprintf(file, "%s", log);
+        fflush(file);
+
+        char result_push[64] = "SUCCESS";
+        char details_push[1024] = "";
+        snprintf(details_push, sizeof(details_push), "%d bytes pushed", total_bytes_pull);
+        if(error_count_pull > 0) {
+            snprintf(result_push, sizeof(result_push), "ERROR");
+            snprintf(details_push, sizeof(details_push), "%s", error_buf_push);
+        }
+
+        time(&cmd_time);
+        timeinfo = std::localtime(&cmd_time);
+        std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+        snprintf(log, sizeof(log), "%s [%s/%s@%s:%d] [%s/%s@%s:%d] [%lu] [%s] [%s]\n", formatted, dp.source.c_str(), dp.file.c_str(),dp.s_host.c_str(), dp.s_port, dp.target.c_str(), dp.file.c_str(), dp.t_host.c_str(), dp.t_port, (unsigned long)pthread_self(), result_push, details_push);
+        fprintf(file, "%s", log);
+        fflush(file);
+        fclose(file);
     }
     return NULL;
 }
@@ -294,13 +391,24 @@ void *worker(void *ptr){
 void* producer(void* arg) { 
     char* config_file = (char*)arg;
 
-    read_config_file(config_file);
+    read_config_file(config_file); // διαβαζει το config
 
     pthread_mutex_lock(&mutex);
     while (!shutdown_flag) {
         while (DirPairs.empty() && !shutdown_flag)
-            pthread_cond_wait(&dirpairs_not_empty, &mutex); // περιμενει να μπει νέο job στο γενικό queue για να συνεχισει
-        if (shutdown_flag) break;
+            pthread_cond_wait(&dirpairs_not_empty, &mutex); // περιμενει να μπει νέο job στο γενικό queue (DirPairs) για να συνεχισει
+        if (shutdown_flag) {
+            time_t cmd_time;
+            time(&cmd_time);
+            char formatted[1024];
+            std::tm* timeinfo = std::localtime(&cmd_time);
+            std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+            char log[2048] = "";    
+            snprintf(log, sizeof(log), "%s Processing remaining queued tasks.\n", formatted);
+            write(newsock, log, strlen(log));
+            printf("%s", log);
+            break;
+        }
         while (DirPairQueue.size() >= bufferSize)
             pthread_cond_wait(&not_full, &mutex);
         
@@ -309,7 +417,7 @@ void* producer(void* arg) {
 
         for (auto& dpList : DirPairList) {
             if(dp.file == dpList.file && dp.source == dpList.source && dp.s_host == dpList.s_host && dp.target == dpList.target && dp.t_host == dpList.t_host && dp.s_port == dpList.s_port && dp.t_port == dpList.t_port){
-                dpList.in_queue = 0;
+                dpList.in_queue = 1;
                 break;
             }
         }
@@ -321,12 +429,22 @@ void* producer(void* arg) {
     pthread_cond_broadcast(&not_empty); // για τους consumers
     pthread_mutex_unlock(&mutex);
 
+    time_t cmd_time;
+    time(&cmd_time);
+    char formatted[1024];
+    std::tm* timeinfo = std::localtime(&cmd_time);
+    std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+    char log[2048] = "";    
+    snprintf(log, sizeof(log), "%s Manager shutdown complete.\n", formatted);
+    write(newsock, log, strlen(log));
+    printf("%s", log);
+
     pthread_exit(NULL);
 }
 
 void *console_command_receiver(void *port){
-     int port_number = *(int *)port;
-     int sock, newsock;
+    int port_number = *(int *)port;
+    int sock;
     struct sockaddr_in server, client;
     socklen_t clientlen;
     struct sockaddr *serverptr=(struct sockaddr *)&server;
@@ -344,8 +462,6 @@ void *console_command_receiver(void *port){
         perror_exit("bind");
 
     if (listen(sock, 1) < 0) perror_exit("listen");
-        printf("Listening for console on port %d\n", port_number);
-
 
     while (1) {
 
@@ -356,14 +472,18 @@ void *console_command_receiver(void *port){
             perror_exit("accept");
 
         printf("Console connected\n");
+        FILE *file = fopen(manager_log, "a");
+        if(file == NULL){
+            perror("opening file");
+            exit(1);
+        }
 
         char buffer[512];
         ssize_t n;
         while ((n = read(newsock, buffer, sizeof(buffer)-1)) > 0) {
             buffer[n] = '\0';
 
-            buffer[strcspn(buffer, "\r\n")] = '\0';
-            printf("Received from console: %s\n", buffer);
+            buffer[strcspn(buffer, "\n")] = '\0';
 
             char cmd[100];
             int offset = 0;
@@ -375,16 +495,71 @@ void *console_command_receiver(void *port){
                     if (c == '@' || c == ':' || c == '-' || c == '>') 
                         c = ' ';
                 }
-    
+
                 std::istringstream iss(data);
                 std::string source, s_host, s_port, target, t_host, t_port;
     
                 iss >> source >> s_host >> s_port >> target >> t_host >> t_port;
 
+                time_t cmd_time;
+                time(&cmd_time);
+                char formatted[1024];
+                std::tm* timeinfo = std::localtime(&cmd_time);
+                std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+                char log[2048] = "";
+                snprintf(log, sizeof(log), "%s Command add %s@%s:%d -> %s@%s:%d\n", formatted, source.c_str(), s_host.c_str(), std::stoi(s_port), target.c_str(), t_host.c_str(), std::stoi(t_port));
+                fprintf(file, "%s", log);
+                fflush(file);
                 list_and_push_files(source,s_host, std::stoi(s_port), target, t_host, std::stoi(t_port));
                 pthread_cond_broadcast(&dirpairs_not_empty);
-
+            } else if (strcmp(cmd, "cancel") == 0){
+                int count = 0;
+                bool found = false;
+                DirPairInfo* dp = nullptr;
+                for (auto& dpList : DirPairList) { // αναζητηση για το directory
+                    if(data == dpList.source){
+                        dpList.in_queue = 0;
+                        count++;
+                        found = true;
+                        dp = &dpList;
+                        break;
+                    }
+                }
+                time_t cmd_time;
+                time(&cmd_time);
+                char formatted[1024];
+                std::tm* timeinfo = std::localtime(&cmd_time);
+                std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+                char log[2048] = "";
+                snprintf(log, sizeof(log), "%s Command cancel %s\n", formatted, data.c_str());
+                fprintf(file, "%s", log);
+                fflush(file); 
+                if(!found) continue;
+                if(!count){
+                    snprintf(log, sizeof(log), "%s Synchronization stopped for %s@%s:%d\n", formatted, dp->source.c_str(), dp->s_host.c_str(), dp->s_port);
+                    write(newsock, log, strlen(log));
+                    printf("%s", log);
+                    fprintf(file, "%s", log);
+                    fflush(file);
+                } else {
+                    snprintf(log, sizeof(log), "%s Directory not being synchronized: %s@%s:%d\n", formatted, dp->source.c_str(), dp->s_host.c_str(), dp->s_port);
+                    write(newsock, log, strlen(log));
+                    printf("%s", log);
+                }
             } else if(strcmp(cmd, "shutdown") == 0){
+                time_t cmd_time;
+                time(&cmd_time);
+                char formatted[1024];
+                std::tm* timeinfo = std::localtime(&cmd_time);
+                std::strftime(formatted, sizeof(formatted), "[%Y-%m-%d %H:%M:%S]", timeinfo);
+                char log[4096] = "";    
+                snprintf(log, sizeof(log), "%s Command shutdown\n", formatted);
+                fprintf(file, "%s", log);
+                fflush(file);
+                snprintf(log, sizeof(log), "%s Shutting down manager...\n%s Waiting for all active workers to finish.\n", formatted, formatted);
+                write(newsock, log, strlen(log));
+                printf("%s", log);
+
                 shutdown_flag = 1;
                 pthread_cond_broadcast(&dirpairs_not_empty);
                 pthread_cond_broadcast(&not_full);
@@ -393,7 +568,7 @@ void *console_command_receiver(void *port){
             }
             
         }
-
+        fclose(file);
         close(newsock);
     }
 

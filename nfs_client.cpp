@@ -54,8 +54,7 @@ int main(int argc, char *argv[]) {
     if (bind(sock, serverptr, sizeof(server)) < 0)
         perror_exit("bind");
 
-    if (listen(sock, 5) < 0) perror_exit("listen");
-        printf("Listening for connections to port %d\n", port_number);
+    if (listen(sock, 1) < 0) perror_exit("listen");
 
      while (1) {
         clientlen = sizeof(client);
@@ -123,9 +122,6 @@ void child_server(int newsock) {
         int n = sscanf(buffer, "%s %s %d %n", cmd, source, &chunk_size, &offset);
         if (n > 2) data = buffer + offset;
 
-        printf("SOURCE: %s\n", source);
-        fflush(stdout);
-
         if (strcmp(cmd, "LIST") == 0) {
             DIR *dir = opendir(source);
             if (dir == NULL) {
@@ -159,7 +155,7 @@ void child_server(int newsock) {
             lseek(file, 0, SEEK_SET); //παει στην αρχη του αρχείου
 
             char header[64];
-            int header_len = snprintf(header, sizeof(header), "%zd ", total);
+            int header_len = snprintf(header, sizeof(header), "%zd ", total); // γραφει το μεγεθος του buffer στο header για να σταλει <size><space><data>
             write(newsock, header, header_len);
 
             while ((bytes = read(file, buffer, sizeof(buffer))) > 0) {
