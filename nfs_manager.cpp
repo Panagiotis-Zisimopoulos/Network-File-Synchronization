@@ -471,7 +471,6 @@ void *console_command_receiver(void *port){
         if ((newsock = accept(sock, clientptr, &clientlen)) < 0)
             perror_exit("accept");
 
-        printf("Console connected\n");
         FILE *file = fopen(manager_log, "a");
         if(file == NULL){
             perror("opening file");
